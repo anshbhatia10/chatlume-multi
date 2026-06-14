@@ -102,6 +102,58 @@ function saveActiveSession() {
     session.selectedFile = state.selectedFile;
 }
 
+function prepareEmptyWorkingChat() {
+    closeMediaModal();
+    disconnectMediaObserver();
+
+    state.messages = [];
+    state.filteredMessages = [];
+    state.messageOnlyCount = 0;
+    state.renderRange = { start: 0, end: 0 };
+    state.colorMap = {};
+    state.senderStats = {};
+    state.emojiStats = {};
+    state.hourlyStats = Array(24).fill(0);
+    state.mediaCount = 0;
+    state.mediaStore = new Map();
+    state.mediaLookup = new Map();
+    state.mediaUrls = new Set();
+    state.mediaMissingCount = 0;
+    state.searchResults = [];
+    state.searchPointer = -1;
+    window.clearTimeout(state.searchTimer);
+    state.searchTimer = null;
+    state.inferredDateOrder = "DMY";
+    state.activeMediaId = "";
+    state.chatTitle = "Chat History";
+    state.zipReader = null;
+
+    updateSearchCounter();
+    if ($("message-list")) $("message-list").innerHTML = "";
+    if ($("emoji-grid")) $("emoji-grid").innerHTML = "";
+}
+
+function closeSessionResources(session) {
+    session?.mediaUrls?.forEach((url) => URL.revokeObjectURL(url));
+    session?.mediaUrls?.clear?.();
+    session?.mediaStore?.forEach((media) => {
+        media.url = "";
+        media.hasLoaded = false;
+        media.loadingPromise = null;
+    });
+    if (session?.zipReader) {
+        session.zipReader.close().catch(() => {});
+        session.zipReader = null;
+    }
+}
+
+function clearFileSelection() {
+    state.selectedFile = null;
+    const fileInput = $("file-input");
+    if (fileInput) fileInput.value = "";
+    resetSelectedFileUI();
+}
+
 function switchToChat(sessionId) {
     if (sessionId === state.activeSessionId) return;
     
@@ -169,10 +221,7 @@ function deleteChatSession(sessionId, event) {
     if (!session) return;
     
     // Clean up session media
-    session.mediaUrls?.forEach(url => URL.revokeObjectURL(url));
-    if (session.zipReader) {
-        session.zipReader.close().catch(() => {});
-    }
+    closeSessionResources(session);
     
     // If deleting the active session, switch to another
     const wasActive = sessionId === state.activeSessionId;
@@ -183,16 +232,14 @@ function deleteChatSession(sessionId, event) {
     if (remainingIds.length === 0) {
         // No chats left — show upload panel
         state.activeSessionId = null;
-        state.zipReader = null;
-        resetChatState();
-        cleanupMediaStore();
+        prepareEmptyWorkingChat();
+        clearFileSelection();
         $('upload-panel')?.classList.remove('hidden');
         $('chat-list-panel')?.classList.add('hidden');
         $('empty-state')?.classList.remove('hidden');
-        $('sidebar-header-title').style.display = 'none';
+        if ($('sidebar-header-title')) $('sidebar-header-title').style.display = 'none';
         if ($('header-name')) $('header-name').innerText = 'Welcome';
         if ($('header-meta')) $('header-meta').innerText = 'ChatLume';
-        $('message-list').innerHTML = '';
         renderSidebarChatList();
         return;
     }
@@ -229,14 +276,14 @@ function renderSidebarChatList() {
         const initial = (s.title || 'C').charAt(0).toUpperCase();
         const subtitle = s.subtitle || `${(s.messageCount || 0).toLocaleString()} messages`;
         return `
-            <button class="chat-item ${isActive ? 'active' : ''}" data-session-id="${id}" type="button">
-                <div class="avatar">${initial}</div>
+            <div class="chat-item ${isActive ? 'active' : ''}" data-session-id="${id}" role="button" tabindex="0">
+                <div class="avatar">${escapeHtml(initial)}</div>
                 <div class="info">
                     <h4>${escapeHtml(s.title || 'Chat')}</h4>
                     <span>${escapeHtml(subtitle)}</span>
                 </div>
                 <button class="del-btn" data-del-session="${id}" type="button" title="Remove chat" aria-label="Remove chat"><i class="ph ph-x"></i></button>
-            </button>
+            </div>
         `;
     }).join('');
     
@@ -244,6 +291,12 @@ function renderSidebarChatList() {
     container.querySelectorAll('.chat-item').forEach(btn => {
         btn.addEventListener('click', (e) => {
             if (e.target.closest('.del-btn')) return;
+            const sid = btn.dataset.sessionId;
+            if (sid) switchToChat(sid);
+        });
+        btn.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
             const sid = btn.dataset.sessionId;
             if (sid) switchToChat(sid);
         });
@@ -259,6 +312,7 @@ function renderSidebarChatList() {
 
 function showUploadPanel() {
     saveActiveSession();
+    clearFileSelection();
     $('upload-panel')?.classList.remove('hidden');
     $('chat-list-panel')?.classList.add('hidden');
     if (window.innerWidth <= 800) setSidebarState(true);
@@ -299,7 +353,6 @@ function bindUI() {
     $("theme-toggle")?.addEventListener("click", toggleTheme);
     $("mobile-menu")?.addEventListener("click", toggleSidebar);
     $("sidebar-backdrop")?.addEventListener("click", toggleSidebar);
-    $("chat-list-item")?.addEventListener("click", handleChatSelect);
     $("load-chat")?.addEventListener("click", initViewer);
     $("new-chat-btn")?.addEventListener("click", showUploadPanel);
     $("new-chat-from-list")?.addEventListener("click", showUploadPanel);
@@ -793,6 +846,9 @@ async function initViewer() {
     saveActiveSession();
 
     state.myName = displayName;
+    state.activeSessionId = null;
+    prepareEmptyWorkingChat();
+
     const isZip = file.name.toLowerCase().endsWith(".zip");
     const initText = isZip ? "Opening ZIP and scanning entries..." : "Reading text file...";
     
@@ -800,9 +856,6 @@ async function initViewer() {
     
     await new Promise(resolve => requestAnimationFrame(resolve));
     await new Promise(resolve => setTimeout(resolve, 60));
-
-    cleanupMediaStore();
-    resetChatState();
 
     if (window.innerWidth <= 800) {
         setSidebarState(false);
@@ -880,6 +933,12 @@ async function initViewer() {
         showDonationModal();
     } catch (error) {
         console.error(error);
+        closeSessionResources({
+            mediaUrls: state.mediaUrls,
+            mediaStore: state.mediaStore,
+            zipReader: state.zipReader
+        });
+        state.zipReader = null;
         const emptyEl = document.getElementById("empty-state");
         if (emptyEl) {
             emptyEl.innerHTML = `
@@ -1064,6 +1123,8 @@ function releaseOffscreenMediaUrls() {
 
 function cleanupObjectUrls() {
     cleanupMediaStore();
+    Object.values(state.chatSessions).forEach(closeSessionResources);
+    state.chatSessions = {};
     if (state.profileObjectUrl) {
         URL.revokeObjectURL(state.profileObjectUrl);
         state.profileObjectUrl = "";
