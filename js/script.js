@@ -60,8 +60,209 @@ const state = {
     isLoading: false,
     loadGeneration: 0,
     zipReader: null,
-    mediaObserver: null
+    mediaObserver: null,
+    // Multi-chat session management
+    chatSessions: {},
+    activeSessionId: null,
+    sessionCounter: 0
 };
+
+// Multi-chat session management
+function generateSessionId() {
+    return 'session-' + (++state.sessionCounter) + '-' + Date.now().toString(36);
+}
+
+function saveActiveSession() {
+    if (!state.activeSessionId) return;
+    const session = state.chatSessions[state.activeSessionId];
+    if (!session) return;
+    
+    const viewport = $('viewport');
+    if (viewport) session.scrollTop = viewport.scrollTop;
+    
+    session.myName = state.myName;
+    session.messages = state.messages;
+    session.filteredMessages = state.filteredMessages;
+    session.messageOnlyCount = state.messageOnlyCount;
+    session.colorMap = state.colorMap;
+    session.senderStats = state.senderStats;
+    session.emojiStats = state.emojiStats;
+    session.hourlyStats = state.hourlyStats;
+    session.mediaCount = state.mediaCount;
+    session.mediaMissingCount = state.mediaMissingCount;
+    session.mediaStore = state.mediaStore;
+    session.mediaLookup = state.mediaLookup;
+    session.mediaUrls = state.mediaUrls;
+    session.searchResults = state.searchResults;
+    session.searchPointer = state.searchPointer;
+    session.inferredDateOrder = state.inferredDateOrder;
+    session.chatTitle = state.chatTitle;
+    session.renderRange = state.renderRange;
+    session.zipReader = state.zipReader;
+    session.selectedFile = state.selectedFile;
+}
+
+function switchToChat(sessionId) {
+    if (sessionId === state.activeSessionId) return;
+    
+    // Save current session state
+    saveActiveSession();
+    
+    // Clean up current viewport media observer
+    disconnectMediaObserver();
+    closeMediaModal();
+    state.activeMediaId = '';
+    
+    // Load target session
+    const session = state.chatSessions[sessionId];
+    if (!session) return;
+    
+    state.activeSessionId = sessionId;
+    state.myName = session.myName || '';
+    state.messages = session.messages || [];
+    state.filteredMessages = session.filteredMessages || [];
+    state.messageOnlyCount = session.messageOnlyCount || 0;
+    state.colorMap = session.colorMap || {};
+    state.senderStats = session.senderStats || {};
+    state.emojiStats = session.emojiStats || {};
+    state.hourlyStats = session.hourlyStats || Array(24).fill(0);
+    state.mediaCount = session.mediaCount || 0;
+    state.mediaMissingCount = session.mediaMissingCount || 0;
+    state.mediaStore = session.mediaStore || new Map();
+    state.mediaLookup = session.mediaLookup || new Map();
+    state.mediaUrls = session.mediaUrls || new Set();
+    state.searchResults = session.searchResults || [];
+    state.searchPointer = session.searchPointer || -1;
+    state.inferredDateOrder = session.inferredDateOrder || 'DMY';
+    state.chatTitle = session.chatTitle || 'Chat History';
+    state.renderRange = session.renderRange || { start: 0, end: 0 };
+    state.zipReader = session.zipReader || null;
+    state.selectedFile = session.selectedFile || null;
+    
+    // Update UI
+    $('upload-panel')?.classList.add('hidden');
+    $('chat-list-panel')?.classList.remove('hidden');
+    $('empty-state')?.classList.add('hidden');
+    
+    if ($('header-name')) $('header-name').innerText = state.chatTitle;
+    if ($('header-meta')) $('header-meta').innerText = `${state.messageOnlyCount.toLocaleString()} messages${state.mediaCount ? ' • ' + state.mediaCount.toLocaleString() + ' media' : ''}`;
+    if ($('profile-display-name')) $('profile-display-name').innerText = state.myName || 'You';
+    
+    renderSidebarChatList();
+    renderChatList();
+    generateStats();
+    
+    // Restore scroll position
+    if (session.scrollTop) {
+        requestAnimationFrame(() => {
+            const vp = $('viewport');
+            if (vp) vp.scrollTop = session.scrollTop;
+        });
+    } else {
+        requestAnimationFrame(scrollToBottom);
+    }
+}
+
+function deleteChatSession(sessionId, event) {
+    if (event) { event.stopPropagation(); }
+    const session = state.chatSessions[sessionId];
+    if (!session) return;
+    
+    // Clean up session media
+    session.mediaUrls?.forEach(url => URL.revokeObjectURL(url));
+    if (session.zipReader) {
+        session.zipReader.close().catch(() => {});
+    }
+    
+    // If deleting the active session, switch to another
+    const wasActive = sessionId === state.activeSessionId;
+    delete state.chatSessions[sessionId];
+    
+    const remainingIds = Object.keys(state.chatSessions);
+    
+    if (remainingIds.length === 0) {
+        // No chats left — show upload panel
+        state.activeSessionId = null;
+        state.zipReader = null;
+        resetChatState();
+        cleanupMediaStore();
+        $('upload-panel')?.classList.remove('hidden');
+        $('chat-list-panel')?.classList.add('hidden');
+        $('empty-state')?.classList.remove('hidden');
+        $('sidebar-header-title').style.display = 'none';
+        if ($('header-name')) $('header-name').innerText = 'Welcome';
+        if ($('header-meta')) $('header-meta').innerText = 'ChatLume';
+        $('message-list').innerHTML = '';
+        renderSidebarChatList();
+        return;
+    }
+    
+    if (wasActive) {
+        // Switch to first remaining
+        switchToChat(remainingIds[0]);
+    } else {
+        renderSidebarChatList();
+    }
+}
+
+function renderSidebarChatList() {
+    const container = $('multi-chat-list');
+    if (!container) return;
+    
+    const sessionIds = Object.keys(state.chatSessions);
+    const count = $('sidebar-chat-count');
+    const title = $('sidebar-header-title');
+    
+    if (sessionIds.length === 0) {
+        container.innerHTML = '';
+        if (title) title.style.display = 'none';
+        if (count) count.textContent = '0 loaded';
+        return;
+    }
+    
+    if (title) title.style.display = '';
+    if (count) count.textContent = `${sessionIds.length} loaded`;
+    
+    container.innerHTML = sessionIds.map(id => {
+        const s = state.chatSessions[id];
+        const isActive = id === state.activeSessionId;
+        const initial = (s.title || 'C').charAt(0).toUpperCase();
+        const subtitle = s.subtitle || `${(s.messageCount || 0).toLocaleString()} messages`;
+        return `
+            <button class="chat-item ${isActive ? 'active' : ''}" data-session-id="${id}" type="button">
+                <div class="avatar">${initial}</div>
+                <div class="info">
+                    <h4>${escapeHtml(s.title || 'Chat')}</h4>
+                    <span>${escapeHtml(subtitle)}</span>
+                </div>
+                <button class="del-btn" data-del-session="${id}" type="button" title="Remove chat" aria-label="Remove chat"><i class="ph ph-x"></i></button>
+            </button>
+        `;
+    }).join('');
+    
+    // Bind click events
+    container.querySelectorAll('.chat-item').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            if (e.target.closest('.del-btn')) return;
+            const sid = btn.dataset.sessionId;
+            if (sid) switchToChat(sid);
+        });
+    });
+    
+    container.querySelectorAll('.del-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            const sid = btn.dataset.delSession;
+            if (sid) deleteChatSession(sid, e);
+        });
+    });
+}
+
+function showUploadPanel() {
+    saveActiveSession();
+    $('upload-panel')?.classList.remove('hidden');
+    $('chat-list-panel')?.classList.add('hidden');
+    if (window.innerWidth <= 800) setSidebarState(true);
+}
 
 let deferredPrompt;
 
@@ -100,6 +301,8 @@ function bindUI() {
     $("sidebar-backdrop")?.addEventListener("click", toggleSidebar);
     $("chat-list-item")?.addEventListener("click", handleChatSelect);
     $("load-chat")?.addEventListener("click", initViewer);
+    $("new-chat-btn")?.addEventListener("click", showUploadPanel);
+    $("new-chat-from-list")?.addEventListener("click", showUploadPanel);
     $("copy-upi")?.addEventListener("click", copyUPI);
     $("open-pfp-upload")?.addEventListener("click", () => $("pfp-upload")?.click());
     
@@ -586,8 +789,10 @@ async function initViewer() {
         return;
     }
 
-    state.myName = displayName;
+    // Save the currently active session before changing state for the new chat
+    saveActiveSession();
 
+    state.myName = displayName;
     const isZip = file.name.toLowerCase().endsWith(".zip");
     const initText = isZip ? "Opening ZIP and scanning entries..." : "Reading text file...";
     
@@ -636,6 +841,39 @@ async function initViewer() {
         }
 
         updateUIState(file.name);
+        
+        // Register this new chat as a session
+        const sessionId = generateSessionId();
+        state.chatSessions[sessionId] = {
+            id: sessionId,
+            title: state.chatTitle,
+            subtitle: `${state.messageOnlyCount.toLocaleString()} messages${state.mediaCount ? ' • ' + state.mediaCount.toLocaleString() + ' media' : ''}`,
+            messageCount: state.messageOnlyCount,
+            myName: state.myName,
+            scrollTop: 0,
+            messages: state.messages,
+            filteredMessages: state.filteredMessages,
+            messageOnlyCount: state.messageOnlyCount,
+            colorMap: state.colorMap,
+            senderStats: state.senderStats,
+            emojiStats: state.emojiStats,
+            hourlyStats: state.hourlyStats,
+            mediaCount: state.mediaCount,
+            mediaMissingCount: state.mediaMissingCount,
+            mediaStore: state.mediaStore,
+            mediaLookup: state.mediaLookup,
+            mediaUrls: state.mediaUrls,
+            searchResults: state.searchResults,
+            searchPointer: state.searchPointer,
+            inferredDateOrder: state.inferredDateOrder,
+            chatTitle: state.chatTitle,
+            renderRange: state.renderRange,
+            zipReader: state.zipReader,
+            selectedFile: state.selectedFile
+        };
+        state.activeSessionId = sessionId;
+        renderSidebarChatList();
+        
         renderChatList();
         requestAnimationFrame(scrollToBottom);
         showToast(`Loaded ${state.messageOnlyCount.toLocaleString()} messages`);
@@ -2009,12 +2247,8 @@ function updateUIState(filename) {
     state.chatTitle = filename.replace(/(_chat\.txt|WhatsApp Chat with |\.\w+$)/gi, "").trim() || "Chat History";
     const withMedia = state.mediaCount ? ` • ${state.mediaCount.toLocaleString()} media` : "";
 
-    if ($("sidebar-title")) $("sidebar-title").innerText = state.chatTitle;
     if ($("header-name")) $("header-name").innerText = state.chatTitle;
     if ($("header-meta")) $("header-meta").innerText = `${state.messageOnlyCount.toLocaleString()} messages${withMedia}`;
-    if ($("sidebar-sub")) $("sidebar-sub").innerText = state.mediaMissingCount
-        ? `${state.mediaMissingCount} missing attachment${state.mediaMissingCount === 1 ? "" : "s"}`
-        : "Loaded successfully";
     if ($("profile-display-name")) $("profile-display-name").innerText = state.myName || "You";
 
     // Inject export button into header menu (once)
